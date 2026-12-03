@@ -311,21 +311,6 @@ DID 表与密钥算法都按 can-node 的 `ecu-server` 定义（`canstudio/dids.
 | [bms-node](https://github.com/Dik-910/bms-node) | 储能 BMS 节点，复用同一套 UDS 服务端 |
 | [mcu-gateway](https://github.com/Dik-910/mcu-gateway) | Modbus/RS485 网关，另一条链路 |
 
-## 许可证
-
-MIT
-
-## 与同类工具的关系
-
-协议层为独立实现，不引用 udsoncan / can-isotp 的代码；这两个库只在 can-node
-的互操作测试中作为对端使用。界面层使用 PySide6（LGPL，与 MIT 兼容；PyQt5 为 GPL，
-不能与 MIT 混用），固件文件解析使用 bincopy。
-
-同类工具可参考 [UDT](https://github.com/hmf1235789/UDT)、
-[UDS_Python_Prj](https://github.com/teddy1122/UDS_Python_Prj)、
-[uds_tracer](https://github.com/aslansq/uds_tracer)、
-python-can 的 `can.viewer` 与 [cantools](https://github.com/cantools/cantools)。
-
 ## 依赖
 
 | 用途 | 包 | 说明 |
@@ -367,3 +352,18 @@ cd ../can-studio && ./studio.py
 一个诊断地址对（`0x7E0` / `0x7E8`）同一时刻只能有一个 tester：界面已经连上时，
 再从命令行发诊断请求会互相抢响应。看报文不受影响（监视是独立套接字、只收不发），
 但界面和命令行别同时做诊断。
+
+## 与同类工具的关系
+
+协议层为独立实现，不引用 udsoncan / can-isotp 的代码；这两个库只在 can-node
+的互操作测试中作为对端使用。界面层使用 PySide6（LGPL，与 MIT 兼容；PyQt5 为 GPL，
+不能与 MIT 混用），固件文件解析使用 bincopy。
+
+同类工具可参考 [UDT](https://github.com/hmf1235789/UDT)、
+[UDS_Python_Prj](https://github.com/teddy1122/UDS_Python_Prj)、
+[uds_tracer](https://github.com/aslansq/uds_tracer)、
+python-can 的 `can.viewer` 与 [cantools](https://github.com/cantools/cantools)。
+
+## 许可证
+
+MIT
