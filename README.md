@@ -16,9 +16,8 @@ canstudio/history.py 存储：上行报文落 SQLite，供历史与统计查询
 gui/                 界面：五页 Qt 窗口，只调用上面四层，不含协议编码
 ```
 
-这样分层的原因：协议层要能脱离硬件测试。`tests/` 里用假链路把整套服务跑一遍，
-否定响应、0x78 挂起、超时、回显不匹配这些情况都能精确构造出来，不必在真实
-总线上撞运气。
+分层的目的：协议层可以脱离硬件测试。`tests/` 用假链路运行整套服务，
+否定响应、0x78 挂起、超时、回显不匹配都能精确构造，不依赖真实总线。
 
 ## 当前状态
 
@@ -63,7 +62,7 @@ SocketCAN 套接字，所以能看到总线上真实流动的周期帧（ISO-TP 
 
 帧率高的时候需要筛：0x181 每 20 ms 一帧，0x180 每 100 ms，不筛会被淹掉。
 过滤框接受 `0x180 0x181`、`180,181` 这类写法，留空显示全部。
-「暂停」只停止插入新行，采集继续；恢复时会告诉你在暂停期间到达了多少帧。
+「暂停」只停止插入新行，采集继续；恢复时显示暂停期间到达的帧数。
 
 DID 页支持周期读取：勾上「周期读取」并设定间隔，表格按拍刷新；两次之间
 值发生变化时会在日志里点出来。命令行等价物是 `did watch`：
@@ -72,11 +71,10 @@ DID 页支持周期读取：勾上「周期读取」并设定间隔，表格按�
 ./cli.py did watch --did-table config/dids.json --interval 1
 ```
 
-## 网关后面怎么看总线状态
+## 经网关观测总线状态
 
-站在网关后面时，**总线上的周期帧是看不到的**：网关只转发诊断流量，
-不会把整条总线复制到另一侧（`can-gateway` 的 `system.conf` 就是这么配的，
-实测确认）。要在这种拓扑下看「节点状态 / 总线状态」，只能读网关的 MQTT 上行。
+网关只转发诊断流量，不把整条总线复制到另一侧（`can-gateway` 的 `system.conf`
+即为此配置）。该拓扑下周期帧不会出现，观测节点与总线状态只能读网关的 MQTT 上行。
 
 监视页的数据源选「网关 MQTT」，或命令行：
 
@@ -194,8 +192,8 @@ DID 表跟着 ECU 走，所以它是配置而不是代码。默认表在 `config
 make shot            # 离屏重新渲染截图（无显示器也能出图）
 ```
 
-界面测试用 `QT_QPA_PLATFORM=offscreen` 真跑事件循环：构造窗口、注入假 ECU、
-点按钮，断言表格被填写。这样界面代码不是「写完没跑过」。
+界面测试用 `QT_QPA_PLATFORM=offscreen` 运行事件循环：构造窗口、注入假 ECU、
+触发按钮，断言表格内容。
 
 ## 用法
 
@@ -270,7 +268,7 @@ CRC 校验通过：0xB9D45861
 
 ## 协议细节
 
-几处实现上容易错、且已经写进代码注释的地方：
+以下几处与规范字面容易产生偏差，代码中亦有注释：
 
 **`0x34` 的两个 ALFID 不是一回事。** 请求里 `ALFID = 0x44`，高半字节是地址
 字节数、低半字节是长度字节数；响应里高半字节才是 `maxNumberOfBlockLength` 的
@@ -317,21 +315,16 @@ DID 表与密钥算法都按 can-node 的 `ecu-server` 定义（`canstudio/dids.
 
 MIT
 
-## 参考的同类项目
+## 与同类工具的关系
 
-协议与界面都不必从零设计，几个公开项目的做法有直接借鉴价值：
+协议层为独立实现，不引用 udsoncan / can-isotp 的代码；这两个库只在 can-node
+的互操作测试中作为对端使用。界面层使用 PySide6（LGPL，与 MIT 兼容；PyQt5 为 GPL，
+不能与 MIT 混用），固件文件解析使用 bincopy。
 
-| 项目 | 借鉴的点 |
-|---|---|
-| [UDT](https://github.com/hmf1235789/UDT) | 按 `core / transports / services / gui` 分包，服务用注册表扩展 |
-| [UDS_Python_Prj](https://github.com/teddy1122/UDS_Python_Prj) | 刷写上位机的完整流程：固件文件解析 → ISO-TP → UDS 传输服务 |
-| [uds_tracer](https://github.com/aslansq/uds_tracer) | 报文监视界面的信息组织（时间、方向、原始帧、解析结果） |
-| [python-can](https://github.com/hardbyte/python-can) | `can.viewer` 的后台收帧方式与界面骨架 |
-| [cantools](https://github.com/cantools/cantools) | DBC 解码，监视页按信号名展示而非裸字节 |
-
-本仓库的取舍：协议层自己实现（这样两侧实现独立，互操作测试才有意义），
-界面层用 PySide6（官方绑定，LGPL，与 MIT 兼容；PyQt5 是 GPL，不能与 MIT 混用），
-固件文件解析用 `bincopy`（Intel HEX 与 S-record 的格式细节不必自己维护）。
+同类工具可参考 [UDT](https://github.com/hmf1235789/UDT)、
+[UDS_Python_Prj](https://github.com/teddy1122/UDS_Python_Prj)、
+[uds_tracer](https://github.com/aslansq/uds_tracer)、
+python-can 的 `can.viewer` 与 [cantools](https://github.com/cantools/cantools)。
 
 ## 依赖
 
@@ -347,7 +340,7 @@ pip install python-can can-isotp bincopy PySide6-Essentials
 
 测试只依赖标准库：假链路代替 SocketCAN，离屏后端代替显示器。
 
-## 本地跑起来看实时通信
+## 本地联调
 
 三步，都在同一台机器上：
 
