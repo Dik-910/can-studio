@@ -1,6 +1,6 @@
 # can-studio
 
-> 本仓库是[工商业储能电池簇监控系统](https://github.com/Dik-910/battery-monitoring-system)的上位机层。
+> 本仓库是[工商业储能电池簇监控系统](https://github.com/Dik-910/energy-storage-bms)的上位机层。
 
 CAN / UDS 诊断上位机。面向 [can-node](https://github.com/Dik-910/can-node) 的
 诊断服务与 Bootloader，也适用于任何遵守 ISO 14229 的 ECU。
