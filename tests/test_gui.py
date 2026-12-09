@@ -68,6 +68,14 @@ def ecu_handler(request):
             return bytes([0x59, 0x05, 0x01, 0xC1, 0x00, 0x87, 0x26,
                           1, 0x00, 0x01, 0xAA, 0x08, 0x00, 0x00, 0xF8])
         return negative(request, 0x12)
+    if sid == 0x27:
+        # 种子固定，钥匙不校验：验的是「发种子 → 回钥匙 → 正响应」这条流程
+        if request[1] == 0x01:
+            return bytes([0x67, 0x01, 0x11, 0x22, 0x33, 0x44])
+        return bytes([0x67, request[1]])
+    if sid == 0x3E:
+        # 抑制正响应时服务器不回
+        return None
     if sid == 0x10:
         return b"\x50" + request[1:2] + b"\x00\x32\x13\x88"
     if sid == 0x14:
@@ -105,8 +113,8 @@ class MainWindowTest(unittest.TestCase):
 
     def test_all_pages_present(self):
         self.assertEqual([p.title for p in self.window.pages],
-                         ["连接", "数据标识", "故障码", "刷写", "报文监视", "历史"])
-        self.assertEqual(self.window.nav.count(), 6)
+                         ["连接", "会话", "数据标识", "故障码", "刷写", "报文监视", "历史"])
+        self.assertEqual(self.window.nav.count(), 7)
 
     def test_requires_connection_first(self):
         self.window.set_client(None)
@@ -193,6 +201,49 @@ class MainWindowTest(unittest.TestCase):
         self.window.set_client(None)
         self.pages["报文监视"].toggle_capture()
         self.assertIn("先连接", self.window.log_view.toPlainText())
+
+    # ---------------- 会话 / 安全访问 / 保活 ----------------
+
+    def test_session_page_requires_connection(self):
+        self.window.set_client(None)
+        self.pages["会话"].session_button.click()
+        self.assertIn("请先在「连接」页建立连接",
+                      self.window.log_view.toPlainText())
+
+    def test_session_switch_reports_state(self):
+        page = self.pages["会话"]
+        page.session_box.setCurrentIndex(page.session_box.findData(0x03))
+        page.session_button.click()
+
+        self.assertTrue(wait_for(
+            self.app, lambda: "扩展会话" in page.session_state.text()))
+        self.assertIn("会话切换：扩展会话", self.window.log_view.toPlainText())
+
+    def test_switch_session_clears_unlock(self):
+        """切会话清零解锁状态 —— 服务器行为，界面必须跟着变。"""
+        page = self.pages["会话"]
+        page.unlock_button.click()
+        self.assertTrue(wait_for(self.app, lambda: page.unlocked == 1))
+
+        page.session_button.click()
+        self.assertTrue(wait_for(self.app, lambda: page.unlocked is None))
+        self.assertEqual(page.unlock_state.text(), "未解锁")
+
+    def test_keepalive_sends_3e_and_stops(self):
+        page = self.pages["会话"]
+        ecu = self.window.client.link
+
+        page.ka_interval.setValue(500)
+        page.keepalive.setChecked(True)
+        self.assertTrue(page.timer.isActive())
+
+        self.assertTrue(wait_for(self.app, lambda: page.ping_count >= 1, timeout=3))
+        self.assertTrue(
+            any(frame[:1] == b"\x3e" for frame in ecu.sent),
+            "保活应当发出 0x3E 请求")
+
+        page.keepalive.setChecked(False)
+        self.assertFalse(page.timer.isActive())
 
 
 if __name__ == "__main__":

@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 from canstudio.dids import DEFAULT_TABLE
 
 from .pages import (ConnectionPage, DidPage, DtcPage, FlashPage, HistoryPage,
-                    MonitorPage, describe_link)
+                    MonitorPage, SessionPage, describe_link)
 from .worker import TaskRunner
 
 
@@ -48,6 +48,7 @@ class MainWindow(QMainWindow):
 
         self.pages = [
             ConnectionPage(self),
+            SessionPage(self),
             DidPage(self),
             DtcPage(self),
             FlashPage(self),

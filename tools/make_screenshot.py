@@ -52,6 +52,10 @@ def pump(app, seconds):
         time.sleep(0.01)
 
 
+def goto(window, title):
+    """按标题切页。页面增删后下标会变，标题不会。"""
+    window.nav.setCurrentRow([page.title for page in window.pages].index(title))
+
 class SampleMonitor:
     """给截图用的假监视器：吐几帧真实格式的报文，然后停住。"""
 
@@ -99,7 +103,7 @@ def main():
     did_page.read_all.click()
     pump(app, 1.2)
 
-    window.nav.setCurrentRow(2)
+    goto(window, "故障码")
     pages["故障码"].read_button.click()
     pump(app, 0.8)
 
@@ -152,7 +156,7 @@ def main():
     window.log("0xF190 VIN = LSVAA1234567890AB")
     window.log("读到 3 条故障")
     window.log("DBC 已载入：5 条报文（NodeStatus, BusStatus, PackData, FaultEvent…）")
-    window.nav.setCurrentRow(4)
+    goto(window, "报文监视")
     pump(app, 0.3)
 
     ok = render(app, window, out)
@@ -163,7 +167,7 @@ def main():
     did_page.poll.setChecked(True)
     pump(app, 0.6)
     did_page.poll.setChecked(False)
-    window.nav.setCurrentRow(1)
+    goto(window, "数据标识")
     pump(app, 0.3)
     ok = render(app, window, out.replace(".png", "-dids.png")) and ok
 
@@ -174,7 +178,7 @@ def main():
     if history.table.rowCount():
         history.table.selectRow(0)
         history.plot_selected()
-    window.nav.setCurrentRow(5)
+    goto(window, "历史")
     pump(app, 0.4)
     ok = render(app, window, out.replace(".png", "-history.png")) and ok
 

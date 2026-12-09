@@ -164,6 +164,185 @@ class ConnectionPage(Page):
             self.state.setText("未连接")
 
 
+class SessionPage(Page):
+    """会话、安全访问与保活。
+
+    这三件事贯穿所有诊断操作：切换会话会把解锁状态清零，S3 超时回默认会话，
+    长会话没有 3E 会被服务器踢出。单独一页的作用是让它们的状态始终可见，
+    而不是写失败之后才回头猜原因。
+    """
+
+    title = "会话"
+
+    SESSIONS = [("默认会话", 0x01), ("编程会话", 0x02), ("扩展会话", 0x03)]
+
+    def __init__(self, app):
+        super().__init__(app)
+
+        self.unlocked = None
+        self.ping_count = 0
+
+        # ---- 会话 ----
+        self.session_box = QComboBox()
+        for name, code in self.SESSIONS:
+            self.session_box.addItem(f"{name}（0x{code:02X}）", code)
+
+        self.session_button = QPushButton("切换")
+        self.session_button.clicked.connect(self.change)
+        self.session_state = QLabel("未连接")
+
+        session_row = QHBoxLayout()
+        session_row.addWidget(QLabel("会话"))
+        session_row.addWidget(self.session_box)
+        session_row.addWidget(self.session_button)
+        session_row.addWidget(self.session_state)
+        session_row.addStretch(1)
+
+        # ---- 安全访问 ----
+        self.level = QSpinBox()
+        self.level.setRange(1, 0x40)
+        self.level.setValue(1)
+        self.level.setMaximumWidth(70)
+
+        self.unlock_button = QPushButton("取种子并解锁")
+        self.unlock_button.clicked.connect(self.unlock)
+        self.unlock_state = QLabel("未解锁")
+
+        unlock_row = QHBoxLayout()
+        unlock_row.addWidget(QLabel("安全等级"))
+        unlock_row.addWidget(self.level)
+        unlock_row.addWidget(self.unlock_button)
+        unlock_row.addWidget(self.unlock_state)
+        unlock_row.addStretch(1)
+
+        # ---- 保活 ----
+        self.keepalive = QCheckBox("保持会话（0x3E 00）")
+        self.keepalive.toggled.connect(self.toggle_keepalive)
+        self.ka_interval = QSpinBox()
+        self.ka_interval.setRange(500, 10000)
+        self.ka_interval.setSingleStep(500)
+        self.ka_interval.setValue(2000)
+        self.ka_interval.setSuffix(" ms")
+        self.ka_interval.setMaximumWidth(100)
+        self.ka_count = QLabel("")
+
+        from PySide6.QtCore import QTimer
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.ping)
+
+        ka_row = QHBoxLayout()
+        ka_row.addWidget(self.keepalive)
+        ka_row.addWidget(self.ka_interval)
+        ka_row.addWidget(self.ka_count)
+        ka_row.addStretch(1)
+
+        hint = QLabel("切换会话会清零解锁状态；写 DID 前若已超时，需重新解锁。"
+                      "长会话没有保活会在 S3 超时后回默认会话。")
+        hint.setWordWrap(True)
+
+        layout = QVBoxLayout(self)
+        layout.addLayout(session_row)
+        layout.addLayout(unlock_row)
+        layout.addLayout(ka_row)
+        layout.addWidget(hint)
+        layout.addStretch(1)
+
+    # ---------------- 会话 ----------------
+
+    def change(self):
+        client = self.app.require_client()
+        if client is None:
+            return
+
+        code = self.session_box.currentData()
+        self.session_state.setText("切换中…")
+
+        def work():
+            client.change_session(code)
+            return code
+
+        self.app.run(work, self.on_session, self.on_error)
+
+    def on_session(self, code):
+        # 切会话清零安全访问状态，这是服务器行为，界面必须跟着变
+        self.unlocked = None
+        self.unlock_state.setText("未解锁")
+
+        name = dict((c, n) for n, c in self.SESSIONS).get(code, f"0x{code:02X}")
+        self.session_state.setText(f"{name}（0x{code:02X}）")
+        self.app.log(f"会话切换：{name}")
+
+    # ---------------- 安全访问 ----------------
+
+    def unlock(self):
+        client = self.app.require_client()
+        if client is None:
+            return
+
+        level = self.level.value()
+        self.unlock_state.setText("解锁中…")
+
+        def work():
+            client.unlock(level)
+            return level
+
+        self.app.run(work, self.on_unlocked, self.on_error)
+
+    def on_unlocked(self, level):
+        self.unlocked = level
+        self.unlock_state.setText(f"已解锁（等级 {level}）")
+        self.app.log(f"安全访问通过：等级 {level}")
+
+    def on_error(self, message):
+        self.unlock_state.setText("失败")
+        self.app.log(f"会话操作失败：{message}")
+
+    # ---------------- 保活 ----------------
+
+    def toggle_keepalive(self, enabled):
+        if not enabled:
+            self.timer.stop()
+            return
+
+        if self.app.client is None:
+            self.keepalive.setChecked(False)
+            self.app.log("先连接再开保持会话")
+            return
+
+        self.timer.start(self.ka_interval.value())
+        self.app.log(f"保持会话已开启，{self.ka_interval.value() / 1000:.1f} s 一次")
+
+    def stop_keepalive(self):
+        if self.timer.isActive():
+            self.timer.stop()
+        if self.keepalive.isChecked():
+            self.keepalive.blockSignals(True)
+            self.keepalive.setChecked(False)
+            self.keepalive.blockSignals(False)
+
+    def ping(self):
+        client = self.app.client
+        if client is None:
+            self.stop_keepalive()
+            return
+        # 上一拍还没回来就跳过，不往总线上堆请求
+        if self.app.runner.busy():
+            return
+
+        self.app.run(client.tester_present, self.on_ping, self.on_error)
+
+    def on_ping(self, _result):
+        self.ping_count += 1
+        self.ka_count.setText(f"已发 {self.ping_count} 次")
+
+    def set_client(self, client):
+        if client is None:
+            self.stop_keepalive()
+            self.session_state.setText("未连接")
+            self.unlocked = None
+            self.unlock_state.setText("未解锁")
+
+
 class DidPage(Page):
     """DID 读写与周期读取。
 
