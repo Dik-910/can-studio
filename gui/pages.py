@@ -826,6 +826,13 @@ class FlashPage(Page):
         self.verify = QCheckBox("刷完校验 CRC")
         self.verify.setChecked(True)
 
+        # 摘要 DID 是第二道独立确认：不依赖 0x31 例程，直接从 ECU 读回
+        # (CRC32, 长度) 与本地固件比对。ECU 不回这个 DID 时只记一条日志。
+        self.digest_check = QCheckBox("刷后比对摘要")
+        self.digest_check.setChecked(True)
+        self.digest_did = QLineEdit("0x0301")
+        self.digest_did.setMaximumWidth(90)
+
         self.start = QPushButton("开始刷写")
         self.start.clicked.connect(self.run_flash)
         self.cancel = QPushButton("取消")
@@ -845,6 +852,8 @@ class FlashPage(Page):
 
         buttons = QHBoxLayout()
         buttons.addWidget(self.verify)
+        buttons.addWidget(self.digest_check)
+        buttons.addWidget(self.digest_did)
         buttons.addStretch(1)
         buttons.addWidget(self.start)
         buttons.addWidget(self.cancel)
@@ -856,6 +865,7 @@ class FlashPage(Page):
         layout.addStretch(1)
 
         self._cancel_flag = False
+        self._last = None
 
     def browse(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -905,6 +915,46 @@ class FlashPage(Page):
         if result.crc_ecu is not None:
             text += f"，CRC 0x{result.crc_ecu:08X} 校验通过"
         self.app.log(text)
+
+        self._last = result
+        if self.digest_check.isChecked():
+            self.read_digest(result)
+
+    def read_digest(self, result):
+        """刷完从 ECU 读回 (CRC32, 长度)，与本地固件比对。
+
+        与 0x31 0202 的差别：那个是让 ECU 自己算，这个是 ECU 报它存着的是什么。
+        两条都过，才说明「写进去的」就是「发出去的」。
+        """
+        client = self.app.client
+        if client is None:
+            return
+
+        try:
+            did = int(self.digest_did.text(), 0)
+        except ValueError:
+            self.app.log("摘要 DID 必须是数值，例如 0x0301")
+            return
+
+        def work():
+            raw = client.read_did(did)
+            if len(raw) < 8:
+                raise ValueError(f"DID 0x{did:04X} 返回 {len(raw)} 字节，期望 8")
+            return (int.from_bytes(raw[0:4], "big"), int.from_bytes(raw[4:8], "big"))
+
+        self.app.run(work, lambda pair: self.on_digest(result, pair),
+                     lambda message: self.app.log(f"摘要读取失败：{message}"))
+
+    def on_digest(self, result, pair):
+        crc_ecu, size_ecu = pair
+        same = (crc_ecu == result.crc_local and size_ecu == result.bytes_written)
+
+        if same:
+            self.app.log(f"摘要一致：CRC32 0x{crc_ecu:08X} / {size_ecu} 字节")
+        else:
+            self.app.log(
+                f"摘要不一致：ECU 0x{crc_ecu:08X} / {size_ecu} 字节，"
+                f"本地 0x{result.crc_local:08X} / {result.bytes_written} 字节")
 
     def on_failed(self, message):
         self.start.setEnabled(True)

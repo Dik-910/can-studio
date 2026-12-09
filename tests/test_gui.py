@@ -45,6 +45,10 @@ def ecu_handler(request):
             return b"\x62\x01\x01\x0E\x4C"
         if did == 0x0302:
             return b"\x62\x03\x02\x00\x01\x00"
+        if did == 0x0301:
+            # 刷写摘要：CRC32(4) + 长度(4)，都是大端
+            return b"\x62\x03\x01" + (0x11223344).to_bytes(4, "big") \
+                + (2048).to_bytes(4, "big")
         return negative(request, 0x31)
     if sid == 0x19:
         # 请求长度按 ISO 14229-1 校验：0x19 04/06 都是 19 + 子功能 + DTC3 + 记录号，
@@ -196,6 +200,29 @@ class MainWindowTest(unittest.TestCase):
 
         self.assertIn("读取固件失败", self.window.log_view.toPlainText())
         self.assertTrue(page.start.isEnabled(), "start button must stay usable")
+
+    def test_flash_digest_compares_both_fields(self):
+        """摘要比对要同时看 CRC32 与长度，只比 CRC 会漏掉截断。"""
+        from canstudio.flash import FlashResult
+
+        page = self.pages["刷写"]
+        result = FlashResult(9, 2048, 0x11223344, 0x11223344, 0.1)
+
+        page.on_digest(result, (0x11223344, 2048))
+        self.assertIn("摘要一致", self.window.log_view.toPlainText())
+
+        page.on_digest(result, (0x11223344, 1024))
+        self.assertIn("摘要不一致", self.window.log_view.toPlainText())
+
+    def test_flash_reads_digest_from_ecu(self):
+        from canstudio.flash import FlashResult
+
+        page = self.pages["刷写"]
+        result = FlashResult(9, 2048, 0x11223344, None, 0.1)
+        page.read_digest(result)
+
+        self.assertTrue(wait_for(
+            self.app, lambda: "摘要一致" in self.window.log_view.toPlainText()))
 
     def test_monitor_requires_connection(self):
         self.window.set_client(None)
