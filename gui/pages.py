@@ -990,6 +990,8 @@ class MonitorPage(Page):
         self.held = 0
         self.counts = {}
         self._uplink = None
+        self._monitor = None
+        self.tx_sent = 0
         self.frame_seen.connect(self.append_row)
 
         self.table = make_table(["时刻", "ID", "报文", "字节", "解析"])
@@ -1051,6 +1053,24 @@ class MonitorPage(Page):
         self.id_filter.setPlaceholderText("只看这些 ID，如 0x180 0x181；留空显示全部")
         self.id_filter.textChanged.connect(self.update_filter)
 
+        # 发送：只对 CAN 接口数据源有效。MQTT 是上行，不能往回发。
+        self.tx_id = QLineEdit("0x7E0")
+        self.tx_id.setMaximumWidth(90)
+        self.tx_data = QLineEdit()
+        self.tx_data.setPlaceholderText("十六进制字节，如 02 10 03")
+        self.send_button = QPushButton("发送")
+        self.send_button.clicked.connect(self.send_frame)
+        self.tx_count = QLabel("")
+
+        send_row = QHBoxLayout()
+        send_row.addWidget(QLabel("发送 ID"))
+        send_row.addWidget(self.tx_id)
+        send_row.addWidget(QLabel("数据"))
+        send_row.addWidget(self.tx_data)
+        send_row.addWidget(self.send_button)
+        send_row.addWidget(self.tx_count)
+        send_row.addStretch(1)
+
         self.pause = QPushButton("暂停")
         self.pause.setCheckable(True)
         self.pause.setToolTip("暂停后不再插入新行，采集继续")
@@ -1103,6 +1123,7 @@ class MonitorPage(Page):
         layout.addLayout(top)
         layout.addLayout(src_row)
         layout.addLayout(buttons)
+        layout.addLayout(send_row)
         layout.addWidget(body)
 
         if self.dbc_path.text():
@@ -1205,6 +1226,7 @@ class MonitorPage(Page):
             self.app.log(f"打开监视失败：{exc}")
             return
 
+        self._monitor = monitor
         self.app.log(f"监视 {channel}（原始帧）")
         self._stop = False
         self.toggle.setText("停止")
@@ -1226,6 +1248,7 @@ class MonitorPage(Page):
                         self.frame_seen.emit(item)
             finally:
                 monitor.close()
+                self._monitor = None
             return None
 
         self.app.run(work, lambda _: None, lambda m: self.app.log(f"监视中止：{m}"))
@@ -1320,6 +1343,45 @@ class MonitorPage(Page):
             self.app.log(f"上行已断开（收到 {self._uplink.received} 条，"
                          f"丢弃 {self._uplink.dropped} 条）")
             self._uplink = None
+
+    # ---------------- 发送 ----------------
+
+    def send_frame(self):
+        """发一帧原始报文。只对 CAN 接口有效，MQTT 是上行。"""
+        if self.source.currentData() == "mqtt":
+            self.app.log("MQTT 数据源只能收不能发，发送需要 CAN 接口")
+            return
+
+        if self._monitor is None:
+            self.app.log("先点「开始」打开一条 CAN 接口，再发送")
+            return
+
+        try:
+            can_id = int(self.tx_id.text(), 0)
+        except ValueError:
+            self.app.log("发送 ID 必须是数值，例如 0x7E0")
+            return
+
+        text = self.tx_data.text().replace(" ", "").replace(",", "")
+        try:
+            data = bytes.fromhex(text)
+        except ValueError:
+            self.app.log("数据必须是十六进制字节，例如 02 10 03")
+            return
+
+        if len(data) > 8:
+            self.app.log(f"经典 CAN 单帧上限 8 字节，给了 {len(data)} 字节")
+            return
+
+        try:
+            self._monitor.send(can_id, data)
+        except Exception as exc:
+            self.app.log(f"发送失败：{exc}")
+            return
+
+        self.tx_sent += 1
+        self.tx_count.setText(f"已发 {self.tx_sent} 帧")
+        self.app.log(f"发送 0x{can_id:03X} [{len(data)}] {data.hex(' ').upper()}")
 
     def append_row(self, item):
         if len(item) >= 5:

@@ -301,6 +301,7 @@ class FakeMonitor:
 
     def __init__(self, frames):
         self.frames = list(frames)
+        self.sent = []
         self.closed = False
 
     def read(self, timeout_s):
@@ -308,6 +309,9 @@ class FakeMonitor:
             return self.frames.pop(0)
         time.sleep(0.02)
         return None
+
+    def send(self, can_id, data, extended=False):
+        self.sent.append((can_id, bytes(data), bool(extended)))
 
     def close(self):
         self.closed = True
@@ -453,6 +457,39 @@ class MonitorPageTest(unittest.TestCase):
         finally:
             if os.path.exists(path):
                 os.unlink(path)
+
+    # ---------------- 发送 ----------------
+
+    def test_send_requires_open_monitor(self):
+        self.window.set_client(None)
+        self.page.send_frame()
+        self.assertIn("先点「开始」", self.window.log_view.toPlainText())
+
+    def test_send_writes_frame(self):
+        monitor = self.start_with([])
+
+        self.page.tx_id.setText("0x7E0")
+        self.page.tx_data.setText("02 10 03")
+        self.page.send_button.click()
+
+        self.assertEqual(monitor.sent, [(0x7E0, b"\x02\x10\x03", False)])
+        self.assertIn("已发 1 帧", self.page.tx_count.text())
+        self.assertIn("发送 0x7E0 [3] 02 10 03", self.window.log_view.toPlainText())
+
+    def test_send_rejects_oversize(self):
+        monitor = self.start_with([])
+
+        self.page.tx_data.setText("00 01 02 03 04 05 06 07 08")
+        self.page.send_button.click()
+
+        self.assertEqual(monitor.sent, [])
+        self.assertIn("上限 8 字节", self.window.log_view.toPlainText())
+
+    def test_send_refuses_mqtt_source(self):
+        self.page.source.setCurrentIndex(1)          # 网关 MQTT
+        self.page.send_button.click()
+
+        self.assertIn("只能收不能发", self.window.log_view.toPlainText())
 
 
 @unittest.skipUnless(HAVE_QT, "PySide6 not installed")

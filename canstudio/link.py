@@ -127,6 +127,21 @@ class FrameMonitor:
             return None
         return (msg.timestamp, msg.arbitration_id, bytes(msg.data), msg.is_extended_id)
 
+    def send(self, can_id, data, extended=False):
+        """发一帧原始报文。
+
+        SocketCAN 的套接字既能收也能发，不需要另开一条；多开反而会让
+        发送失败的错误码与接收混在一起。经典 CAN 单帧上限 8 字节，
+        超长由调用方拦，这里不静默截断。
+        """
+        ensure_dependencies()
+        import can
+
+        frame = can.Message(arbitration_id=int(can_id), data=bytes(data),
+                            is_extended_id=bool(extended))
+        self._bus.send(frame, timeout=0.2)
+        return frame
+
     def close(self):
         try:
             self._bus.shutdown()
