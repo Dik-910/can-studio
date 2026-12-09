@@ -642,9 +642,17 @@ class MonitorPage(Page):
         self.topic_edit = QLineEdit("gw/can")
         self.topic_edit.setMaximumWidth(120)
 
+        # 监视接口可以独立于 UDS 连接：诊断链在 vcan0，节点周期帧在 vcan1，
+        # 两个总线上看到的东西不一样，绑死在连接上就只能看到一个。
+        self.iface_edit = QLineEdit()
+        self.iface_edit.setMaximumWidth(140)
+        self.iface_edit.setPlaceholderText("留空跟随连接")
+
         src_row = QHBoxLayout()
         src_row.addWidget(QLabel("数据源"))
         src_row.addWidget(self.source)
+        src_row.addWidget(QLabel("接口"))
+        src_row.addWidget(self.iface_edit)
         src_row.addWidget(QLabel("broker"))
         src_row.addWidget(self.broker)
         src_row.addWidget(QLabel("主题"))
@@ -793,12 +801,14 @@ class MonitorPage(Page):
             return
 
         client = self.app.client
-        channel = getattr(client.link, "channel", None) if client else None
-        if client is None:
-            self.app.log("先连接")
+        typed = self.iface_edit.text().strip()
+        channel = typed or (getattr(client.link, "channel", None) if client else None)
+
+        if client is None and not typed:
+            self.app.log("先连接，或在「接口」里填总线名")
             return
         if not channel and self._monitor_factory is self._open_monitor:
-            self.app.log("当前链路没有通道名，无法开原始帧监视")
+            self.app.log("当前链路没有通道名，在「接口」里填总线名")
             return
 
         try:
@@ -807,6 +817,7 @@ class MonitorPage(Page):
             self.app.log(f"打开监视失败：{exc}")
             return
 
+        self.app.log(f"监视 {channel}（原始帧）")
         self._stop = False
         self.toggle.setText("停止")
 
@@ -815,7 +826,8 @@ class MonitorPage(Page):
             try:
                 while not self._stop:
                     now = time.monotonic()
-                    if self.keepalive.isChecked() and now - last_ping > 2.0:
+                    if (self.keepalive.isChecked() and client is not None
+                            and now - last_ping > 2.0):
                         try:
                             client.tester_present()
                         except Exception:

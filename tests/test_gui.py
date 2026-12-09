@@ -277,6 +277,37 @@ class MonitorPageTest(unittest.TestCase):
         self.assertEqual(self.page.toggle.text(), "开始")
         self.assertTrue(wait_for(self.app, lambda: monitor.closed))
 
+    def test_monitor_interface_overrides_connection(self):
+        """监视接口与 UDS 连接分开：诊断在 vcan0，节点周期帧在 vcan1。"""
+        seen = {}
+
+        def factory(channel):
+            seen["channel"] = channel
+            return FakeMonitor([])
+
+        self.page._monitor_factory = factory
+        self.page.iface_edit.setText("vcan1")
+        self.page.toggle_capture()
+
+        self.assertEqual(seen.get("channel"), "vcan1")
+        self.assertIn("监视 vcan1", self.window.log_view.toPlainText())
+
+    def test_monitor_without_connection_uses_typed_interface(self):
+        """没有 UDS 连接也能单独看总线，只要接口填了。"""
+        self.window.set_client(None)
+        seen = {}
+
+        def factory(channel):
+            seen["channel"] = channel
+            return FakeMonitor([])
+
+        self.page._monitor_factory = factory
+        self.page.iface_edit.setText("vcan0")
+        self.page.toggle_capture()
+
+        self.assertEqual(seen.get("channel"), "vcan0")
+        self.assertNotIn("先连接", self.window.log_view.toPlainText())
+
 
 @unittest.skipUnless(HAVE_QT, "PySide6 not installed")
 class DidTablePageTest(unittest.TestCase):
