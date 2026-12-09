@@ -11,11 +11,12 @@
   - 重绘走定时器而不是每收到一帧就 update()：0x181 是 20ms 一帧，
     50Hz 的重绘会让界面线程白忙
 """
+import math
 import time
 from collections import deque
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QPainter, QPolygonF, QPen
 from PySide6.QtWidgets import QWidget
 
 # 序列配色，深色浅色都能看清
@@ -111,6 +112,10 @@ class TrendChart(QWidget):
         if series is None:
             return False
         if not isinstance(value, (int, float)) or isinstance(value, bool):
+            return False
+        # nan / inf 一旦进坐标换算就会变成非法坐标，绘制侧没有安全的处理方式，
+        # 一律在入口挡掉
+        if not math.isfinite(value):
             return False
 
         series.points.append((float(timestamp), float(value)))
@@ -214,25 +219,27 @@ class TrendChart(QWidget):
         latest = span[1]
         x0 = latest - self.window_s
         low, high = self._scale()
+        kx = plot.width() / self.window_s
+        ky = plot.height() / (high - low)
 
         for key in self._order:
-            series = self._series[key]
-            if not series.points:
+            series = self._series.get(key)
+            if series is None or not series.points:
                 continue
 
-            path = QPainterPath()
-            first = True
-            for stamp, value in series.points:
-                x = plot.left() + (stamp - x0) / self.window_s * plot.width()
-                y = plot.bottom() - (value - low) / (high - low) * plot.height()
-                if first:
-                    path.moveTo(x, y)
-                    first = False
-                else:
-                    path.lineTo(x, y)
+            # 整条线一次画完，不逐点调用 lineTo。
+            # 逐点调用在采集线程同时运行时会让 shiboken 走到
+            # none_dealloc（None 被多减一次引用），进程直接 abort；
+            # 一次 drawPolyline 没有这个问题，顺带快一个数量级。
+            points = [QPointF(plot.left() + (stamp - x0) * kx,
+                              plot.bottom() - (value - low) * ky)
+                      for stamp, value in series.points]
 
             painter.setPen(QPen(series.color, 1.6))
-            painter.drawPath(path)
+            if len(points) == 1:
+                painter.drawPoint(points[0])
+            else:
+                painter.drawPolyline(QPolygonF(points))
 
     def _draw_legend(self, painter, plot):
         font = QFont()
@@ -241,7 +248,9 @@ class TrendChart(QWidget):
 
         x = plot.left() + 8
         for key in self._order:
-            series = self._series[key]
+            series = self._series.get(key)
+            if series is None:
+                continue
             latest = series.latest()
             text = f"{series.label}" + ("" if latest is None else f" {_fmt(latest)}")
             width = painter.fontMetrics().horizontalAdvance(text) + 22

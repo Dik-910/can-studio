@@ -64,6 +64,16 @@ class TrendData(unittest.TestCase):
         self.assertFalse(chart.feed("a", 1.0, None))
         self.assertTrue(chart.feed("a", 1.0, 5))
 
+    def test_feed_rejects_non_finite(self):
+        """nan / inf 进坐标换算就是非法坐标，绘制侧没有安全处理方式。"""
+        chart = self.make()
+        chart.add_series("a")
+
+        self.assertFalse(chart.feed("a", 1.0, float("nan")))
+        self.assertFalse(chart.feed("a", 1.0, float("inf")))
+        self.assertFalse(chart.feed("a", 1.0, float("-inf")))
+        self.assertTrue(chart.feed("a", 1.0, 0.0), "0 是合法值")
+
     def test_latest_and_range(self):
         chart = self.make()
         chart.add_series("a")
