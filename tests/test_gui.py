@@ -47,10 +47,23 @@ def ecu_handler(request):
             return b"\x62\x03\x02\x00\x01\x00"
         return negative(request, 0x31)
     if sid == 0x19:
+        # 请求长度按 ISO 14229-1 校验：0x19 04/06 都是 19 + 子功能 + DTC3 + 记录号，
+        # 少一个字节服务器会回 0x13。假 ECU 不校验长度就测不出这类错。
+        if request[1] in (0x04, 0x06) and len(request) != 6:
+            return negative(request, 0x13)
         if request[1] == 0x02:
             return bytes([0x59, 0x02, 0xFF, 0xC1, 0x00, 0x87, 0x26])
         if request[1] == 0x03:
             return bytes([0x59, 0x03, 0xC1, 0x00, 0x87, 0x01])
+        if request[1] == 0x06:
+            # 59 06 <DTC3> <status> <record> <ext10>（发生次数 + 老化 + 两个时刻）
+            ext = bytes([3, 7]) + (1000).to_bytes(4, "little") \
+                + (5000).to_bytes(4, "little")
+            return bytes([0x59, 0x06, 0xC1, 0x00, 0x87, 0x26, 0x01]) + ext
+        if request[1] == 0x04:
+            # 59 04 <DTC3> <status> <record> <count> <DID 0001> <data>
+            return bytes([0x59, 0x04, 0xC1, 0x00, 0x87, 0x26, 0x01,
+                          1, 0x00, 0x01, 0xAA, 0x08, 0x00, 0x00, 0xF8])
         if request[1] == 0x05:
             return bytes([0x59, 0x05, 0x01, 0xC1, 0x00, 0x87, 0x26,
                           1, 0x00, 0x01, 0xAA, 0x08, 0x00, 0x00, 0xF8])
@@ -127,15 +140,46 @@ class MainWindowTest(unittest.TestCase):
         self.assertEqual(page.table.item(0, 1).text(), "0x26")
         self.assertIn("pending", page.table.item(0, 2).text())
 
-    def test_dtc_snapshot_is_logged(self):
+    def test_dtc_status_column_lists_every_set_bit(self):
+        """0x26 = 0x02 + 0x04 + 0x20，三位都要出现，不能只留一句概述。"""
         page = self.pages["故障码"]
-        page.snapshot_button.click()
+        page.read_button.click()
 
+        self.assertTrue(wait_for(self.app, lambda: page.table.rowCount() > 0))
+        bits = page.table.item(0, 2).text()
+        for name in ("testFailedThisCycle", "pending", "failedSinceClear"):
+            self.assertIn(name, bits)
+
+    def test_dtc_detail_fills_extended_and_snapshot(self):
+        """详情同时填两列：扩展数据回答「发生几次」，快照回答「当时工况」。"""
+        page = self.pages["故障码"]
+        page.read_button.click()
+        self.assertTrue(wait_for(self.app, lambda: page.table.rowCount() > 0))
+
+        page.detail_button.click()
         self.assertTrue(wait_for(
-            self.app,
-            lambda: "U010087" in self.window.log_view.toPlainText()))
+            self.app, lambda: page.table.item(0, 3).text() != "—"))
+
+        self.assertIn("3 次", page.table.item(0, 3).text())
+        self.assertIn("老化 7", page.table.item(0, 3).text())
+        self.assertIn("故障上下文", page.table.item(0, 4).text())
+
         log = self.window.log_view.toPlainText()
         self.assertIn("0x0001", log, "快照里的 DID 应当被解码后打印")
+
+    def test_dtc_clear_needs_confirmation(self):
+        page = self.pages["故障码"]
+        asked = []
+
+        def refuse(text):
+            asked.append(text)
+            return False
+
+        page.confirm = refuse
+        page.clear()
+
+        self.assertEqual(len(asked), 1)
+        self.assertIn("已取消清除", self.window.log_view.toPlainText())
 
     def test_flash_page_rejects_missing_file(self):
         page = self.pages["刷写"]
@@ -308,6 +352,30 @@ class MonitorPageTest(unittest.TestCase):
         self.assertEqual(seen.get("channel"), "vcan0")
         self.assertNotIn("先连接", self.window.log_view.toPlainText())
 
+    def test_export_rows_writes_current_table(self):
+        self.page.dbc_path.setText(self.tmp.name)
+        self.page.load_dbc()
+
+        self.start_with([
+            (1000.0, 0x180, bytes([2, 0x01, 0x00, 0, 0, 0, 0, 0]), False),
+            (1001.0, 0x200, bytes([0xF8, 0x13, 0, 0, 87, 0, 0, 0]), False),
+        ])
+        self.assertTrue(wait_for(self.app, lambda: self.page.table.rowCount() == 2))
+
+        path = self.tmp.name + ".csv"
+        try:
+            self.page.export_rows(path)
+
+            with open(path, encoding="utf-8") as handle:
+                lines = handle.read().splitlines()
+
+            self.assertEqual(lines[0].split(","), ["时刻", "ID", "报文", "字节", "解析"])
+            self.assertIn("0x180", lines[1])
+            self.assertIn("PackData", lines[2])
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
+
 
 @unittest.skipUnless(HAVE_QT, "PySide6 not installed")
 class DidTablePageTest(unittest.TestCase):
@@ -357,8 +425,37 @@ class DidTablePageTest(unittest.TestCase):
 
         self.assertEqual(self.page.table.rowCount(), 2)
         self.assertEqual(self.page.table.item(0, 0).text(), "电池电压")
-        self.assertEqual(self.page.table.item(1, 3).text(), "可写")
+        self.assertEqual(self.page.table.item(1, 4).text(), "可写")
         self.assertIn(self.config, self.page.table_path.text())
+
+    def test_read_records_cost_per_did(self):
+        """耗时单列：同一条总线上 3 ms 与 300 ms 是两种问题。"""
+        self.page.read_all.click()
+
+        row = next(i for i, spec in enumerate(self.page.specs) if spec.did == 0x0101)
+        self.assertTrue(wait_for(
+            self.app, lambda: self.page.table.item(row, 3).text() != "—"))
+        self.assertIn("ms", self.page.table.item(row, 3).text())
+
+    def test_export_rows_writes_csv(self):
+        self.page.read_all.click()
+        row = next(i for i, spec in enumerate(self.page.specs) if spec.did == 0x0101)
+        self.assertTrue(wait_for(
+            self.app, lambda: self.page.table.item(row, 2).text() != "—"))
+
+        path = self.config + ".csv"
+        try:
+            self.page.export_rows(path)
+
+            with open(path, encoding="utf-8") as handle:
+                lines = handle.read().splitlines()
+
+            self.assertEqual(lines[0].split(","), ["名称", "DID", "值", "耗时", "属性"])
+            self.assertTrue(any("0x0101" in line for line in lines[1:]))
+            self.assertTrue(any("3660 mV" in line for line in lines[1:]))
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
 
     def test_broken_table_keeps_previous(self):
         before = self.page.table.rowCount()

@@ -176,8 +176,9 @@ class DidPage(Page):
         super().__init__(app)
         self.specs = []
 
-        self.table = make_table(["名称", "DID", "值", "属性"])
-        self.table.setColumnWidth(3, 60)
+        self.table = make_table(["名称", "DID", "值", "耗时", "属性"])
+        self.table.setColumnWidth(3, 70)
+        self.table.setColumnWidth(4, 60)
 
         self.table_path = QLineEdit()
         self.table_path.setReadOnly(True)
@@ -190,6 +191,8 @@ class DidPage(Page):
         self.read_one.clicked.connect(self.read_selected)
         self.write_one = QPushButton("写入选中")
         self.write_one.clicked.connect(self.write_selected)
+        self.export = QPushButton("导出 CSV")
+        self.export.clicked.connect(self.export_csv)
         self.value_edit = QLineEdit()
         self.value_edit.setPlaceholderText("十六进制字节，如 3C")
 
@@ -216,6 +219,7 @@ class DidPage(Page):
         buttons.addWidget(self.read_one)
         buttons.addWidget(self.value_edit)
         buttons.addWidget(self.write_one)
+        buttons.addWidget(self.export)
         buttons.addStretch(1)
         buttons.addWidget(self.poll)
         buttons.addWidget(self.interval)
@@ -239,8 +243,9 @@ class DidPage(Page):
             self.table.setItem(row, 0, QTableWidgetItem(spec.name))
             self.table.setItem(row, 1, QTableWidgetItem(f"0x{spec.did:04X}"))
             self.table.setItem(row, 2, QTableWidgetItem("—"))
+            self.table.setItem(row, 3, QTableWidgetItem("—"))
             marker = QTableWidgetItem("可写" if spec.writable else "")
-            self.table.setItem(row, 3, marker)
+            self.table.setItem(row, 4, marker)
 
     def browse_table(self):
         path, _ = QFileDialog.getOpenFileName(self, "选择 DID 表", "config",
@@ -282,20 +287,27 @@ class DidPage(Page):
         def work():
             results = []
             for spec in specs:
+                started = time.monotonic()
                 try:
-                    results.append((spec.did, client.read_did(spec.did), None))
+                    raw = client.read_did(spec.did)
+                    cost = (time.monotonic() - started) * 1000.0
+                    results.append((spec.did, raw, None, cost))
                 except Exception as exc:
-                    results.append((spec.did, None, str(exc)))
+                    cost = (time.monotonic() - started) * 1000.0
+                    results.append((spec.did, None, str(exc), cost))
             return results
 
         self.app.run(work, self.on_values, self.on_error)
 
     def on_values(self, results):
         changed = []
-        for did, raw, error in results:
+        for did, raw, error, cost in results:
             row = next((i for i, spec in enumerate(self.specs) if spec.did == did), None)
             if row is None:
                 continue
+
+            # 耗时单列出来：同一条总线上 3 ms 和 300 ms 是两种问题
+            self.table.setItem(row, 3, QTableWidgetItem(f"{cost:.0f} ms"))
 
             if error is not None:
                 self.table.setItem(row, 2, QTableWidgetItem(f"<{error}>"))
@@ -308,6 +320,28 @@ class DidPage(Page):
                 changed.append(f"{label}={value}")
         if changed:
             self.app.log("变化：" + "  ".join(changed))
+
+    def export_csv(self):
+        path, _ = QFileDialog.getSaveFileName(self, "导出 DID 表", "dids.csv",
+                                              "CSV (*.csv)")
+        if path:
+            self.export_rows(path)
+
+    def export_rows(self, path):
+        """把当前表格写成 CSV。用例直接调这个，绕开文件对话框。"""
+        import csv
+
+        with open(path, "w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["名称", "DID", "值", "耗时", "属性"])
+            for row in range(self.table.rowCount()):
+                writer.writerow([
+                    self.table.item(row, col).text() if self.table.item(row, col) else ""
+                    for col in range(self.table.columnCount())
+                ])
+
+        self.app.log(f"已导出 {self.table.rowCount()} 行到 {path}")
+        return path
 
     def on_error(self, message):
         self.app.log(f"读取失败：{message}")
@@ -340,13 +374,14 @@ class DidPage(Page):
             return
 
         def work():
+            started = time.monotonic()
             client.change_session(spec.session if spec.session > 0x01 else 0x03)
             client.unlock(1)
             client.write_did(spec.did, data)
-            return client.read_did(spec.did)
+            raw = client.read_did(spec.did)
+            return (spec.did, raw, None, (time.monotonic() - started) * 1000.0)
 
-        self.app.run(work, lambda raw: self.on_values([(spec.did, raw, None)]),
-                     self.on_error)
+        self.app.run(work, lambda result: self.on_values([result]), self.on_error)
 
     # ---------------- 周期读取 ----------------
 
@@ -384,34 +419,100 @@ class DidPage(Page):
             self.stop_polling()
 
 
+def status_bits(status):
+    """状态字节 -> 置位的位名，按 ISO 14229-1 的位序拼接。
+
+    比一行中文描述更适合排成列：哪几位同时成立一眼能数出来。
+    """
+    return " ".join(name for bit, name, _ in dtc_mod.STATUS_BITS if status & bit)
+
+
+def extended_summary(extended):
+    """扩展数据记录摘要。
+
+    记录 0x01 是 10 字节厂商格式：发生次数 + 老化进度 + 首次/最近发生时刻
+    （小端毫秒）。长度对不上就原样给十六进制，不按 10 字节硬解 ——
+    换 ECU 之后记录长度会变，猜错比不猜更糟。
+    """
+    if not extended:
+        return "—"
+    if len(extended) < 10:
+        return extended.hex(" ").upper()
+
+    occurrence = extended[0]
+    aging = extended[1]
+    first = int.from_bytes(extended[2:6], "little")
+    last = int.from_bytes(extended[6:10], "little")
+    return f"{occurrence} 次 · 老化 {aging} 循环 · 最近 {last} ms"
+
+
+def snapshot_summary(snapshot, limit=2):
+    """快照摘要：只列前几项，完整内容进日志。"""
+    if not snapshot:
+        return "—"
+
+    parts = []
+    for did, raw in snapshot[:limit]:
+        label, value = dids.describe(did, raw)
+        parts.append(f"{label}={value}")
+
+    more = "" if len(snapshot) <= limit else f" …共 {len(snapshot)} 项"
+    return "，".join(parts) + more
+
+
 class DtcPage(Page):
+    """故障码：读码、状态位、扩展数据与快照、清码。
+
+    列的结构对齐诊断工具的故障记忆窗口：一条 DTC 一行，状态位单独成列；
+    扩展数据回答「发生过几次、老化到哪」，快照回答「当时工况是什么」。
+    """
+
     title = "故障码"
+
+    HEADERS = ["DTC", "状态", "状态位", "出现 / 老化", "快照"]
 
     def __init__(self, app):
         super().__init__(app)
 
-        self.table = make_table(["DTC", "状态", "明细"])
+        self.table = make_table(self.HEADERS)
+        self.table.setColumnWidth(3, 150)
+        self.table.setColumnWidth(4, 240)
+        self.entries = []
+
         self.mask = QLineEdit("0xFF")
         self.mask.setMaximumWidth(80)
+        self.mask.setToolTip("状态可用掩码（0x19 02 的第三字节），0xFF 表示不过滤")
 
         self.read_button = QPushButton("读取")
         self.read_button.clicked.connect(self.read)
+        self.detail_button = QPushButton("读详情")
+        self.detail_button.setToolTip("0x19 06 读扩展数据，0x19 04 读快照；未选中行则对该页全部 DTC")
+        self.detail_button.clicked.connect(self.detail)
         self.clear_button = QPushButton("清除")
         self.clear_button.clicked.connect(self.clear)
-        self.snapshot_button = QPushButton("读快照")
-        self.snapshot_button.clicked.connect(self.snapshot)
+
+        # 清码不可逆，默认弹确认框；用例把它替换成直接返回 True 的函数
+        self.confirm = self._ask_confirm
 
         buttons = QHBoxLayout()
         buttons.addWidget(QLabel("状态掩码"))
         buttons.addWidget(self.mask)
         buttons.addWidget(self.read_button)
+        buttons.addWidget(self.detail_button)
         buttons.addWidget(self.clear_button)
-        buttons.addWidget(self.snapshot_button)
         buttons.addStretch(1)
 
         layout = QVBoxLayout(self)
         layout.addLayout(buttons)
         layout.addWidget(self.table)
+
+    def _ask_confirm(self, text):
+        from PySide6.QtWidgets import QMessageBox
+
+        answer = QMessageBox.question(
+            self, "确认", text,
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        return answer == QMessageBox.Yes
 
     def read(self):
         client = self.app.require_client()
@@ -427,17 +528,25 @@ class DtcPage(Page):
         self.app.run(work, self.on_entries, self.on_error)
 
     def on_entries(self, entries):
-        self.table.setRowCount(len(entries))
-        for row, entry in enumerate(entries):
+        self.entries = list(entries)
+        self.table.setRowCount(len(self.entries))
+
+        for row, entry in enumerate(self.entries):
             self.table.setItem(row, 0, QTableWidgetItem(entry.text))
             self.table.setItem(row, 1, QTableWidgetItem(f"0x{entry.status:02X}"))
-            self.table.setItem(row, 2,
-                               QTableWidgetItem(dtc_mod.describe_status(entry.status)))
+            self.table.setItem(row, 2, QTableWidgetItem(status_bits(entry.status)))
+            self.table.setItem(row, 3, QTableWidgetItem("—"))
+            self.table.setItem(row, 4, QTableWidgetItem("—"))
+
         self.app.log(f"读到 {len(entries)} 条故障")
 
     def clear(self):
         client = self.app.require_client()
         if client is None:
+            return
+
+        if not self.confirm("将清除全部故障码，且不可撤销。"):
+            self.app.log("已取消清除")
             return
 
         def work():
@@ -446,29 +555,75 @@ class DtcPage(Page):
 
         self.app.run(work, lambda _: self.read(), self.on_error)
 
-    def snapshot(self):
+    def detail(self):
+        """读选中行（未选中则全部）的扩展数据与快照。"""
+        rows = sorted({i.row() for i in self.table.selectedIndexes()})
+        targets = [self.entries[r] for r in rows] if rows else list(self.entries)
+
+        if not targets:
+            self.app.log("先读取故障码")
+            return
+
         client = self.app.require_client()
         if client is None:
             return
 
+        lengths = dids.did_lengths()
+
         def work():
-            ids = dtc_mod.parse_snapshot_identification(client.read_dtc(0x03))
-            if not ids:
-                return []
-            payload = client.read_dtc(0x05, record=1)
-            return dtc_mod.parse_stored_data(payload, dids.did_lengths())[1]
+            out = []
+            for entry in targets:
+                item = {"code": entry.code, "ext": None, "snapshot": None,
+                        "errors": []}
+                # 两条记录分开取：一条失败不该把另一条也丢掉
+                try:
+                    payload = client.read_dtc(0x06, dtc=entry.code, record=0x01)
+                    item["ext"] = dtc_mod.parse_extended_data(payload)
+                except Exception as exc:
+                    item["errors"].append(f"扩展数据：{exc}")
 
-        self.app.run(work, self.on_snapshots, self.on_error)
+                try:
+                    # 0x19 04 要带快照记录号（19 04 + DTC3 + record），少一个字节
+                    # 服务器回 NRC 0x13，不是「没有快照」
+                    payload = client.read_dtc(0x04, dtc=entry.code, record=0x01)
+                    item["snapshot"] = dtc_mod.parse_snapshot_by_dtc(payload, lengths)
+                except Exception as exc:
+                    item["errors"].append(f"快照：{exc}")
 
-    def on_snapshots(self, entries):
-        if not entries:
-            self.app.log("没有任何 DTC 存了快照")
-            return
-        for entry in entries:
-            self.app.log(f"{entry.text} 记录 {entry.record} 状态 0x{entry.status:02X}")
-            for did, raw in entry.snapshot:
-                label, value = dids.describe(did, raw)
-                self.app.log(f"    0x{did:04X} {label} = {value}")
+                out.append(item)
+            return out
+
+        self.app.run(work, self.on_details, self.on_error)
+
+    def on_details(self, items):
+        for item in items:
+            row = next((i for i, e in enumerate(self.entries) if e.code == item["code"]),
+                       None)
+            if row is None:
+                continue
+
+            entry = self.entries[row]
+            ext = item["ext"]
+            snap = item["snapshot"]
+
+            if ext is not None:
+                self.table.setItem(row, 3,
+                                   QTableWidgetItem(extended_summary(ext.extended)))
+            if snap is not None:
+                self.table.setItem(row, 4,
+                                   QTableWidgetItem(snapshot_summary(snap.snapshot)))
+
+            self.app.log(f"{entry.text} 状态 0x{entry.status:02X} {status_bits(entry.status)}")
+            if ext is not None:
+                self.app.log(f"    扩展：{extended_summary(ext.extended)}")
+            if snap is not None:
+                for did, raw in snap.snapshot:
+                    label, value = dids.describe(did, raw)
+                    self.app.log(f"    0x{did:04X} {label} = {value}")
+            for message in item["errors"]:
+                self.app.log(f"    {message}")
+
+        self.app.log(f"详情 {len(items)} 条")
 
     def on_error(self, message):
         self.app.log(f"故障码操作失败：{message}")
@@ -623,6 +778,9 @@ class MonitorPage(Page):
         self.toggle.clicked.connect(self.toggle_capture)
         clear = QPushButton("清空")
         clear.clicked.connect(self.clear_rows)
+        export = QPushButton("导出")
+        export.setToolTip("把当前表格写成 CSV，用于留证或比对")
+        export.clicked.connect(self.export_csv)
         self.keepalive = QCheckBox("保持会话（0x3E）")
         self.keepalive.setChecked(True)
 
@@ -676,6 +834,7 @@ class MonitorPage(Page):
         buttons = QHBoxLayout()
         buttons.addWidget(self.toggle)
         buttons.addWidget(clear)
+        buttons.addWidget(export)
         buttons.addWidget(self.keepalive)
         buttons.addWidget(QLabel("  过滤"))
         buttons.addWidget(self.id_filter)
@@ -845,6 +1004,31 @@ class MonitorPage(Page):
     def clear_rows(self):
         self.table.setRowCount(0)
         self.reset_counters()
+
+    def export_csv(self):
+        path, _ = QFileDialog.getSaveFileName(self, "导出报文", "frames.csv",
+                                              "CSV (*.csv)")
+        if path:
+            self.export_rows(path)
+
+    def export_rows(self, path):
+        """把当前表格写成 CSV。表里只有最近 200 行，导出的是「看得见的那一段」。"""
+        import csv
+
+        headers = [self.table.horizontalHeaderItem(c).text()
+                   for c in range(self.table.columnCount())]
+
+        with open(path, "w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(headers)
+            for row in range(self.table.rowCount()):
+                writer.writerow([
+                    self.table.item(row, col).text() if self.table.item(row, col) else ""
+                    for col in range(self.table.columnCount())
+                ])
+
+        self.app.log(f"已导出 {self.table.rowCount()} 行到 {path}")
+        return path
 
     def update_filter(self, text):
         self.filter_ids = parse_id_filter(text)
