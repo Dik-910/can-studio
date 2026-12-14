@@ -25,6 +25,7 @@ PALETTE = ["#1D9E75", "#378ADD", "#D85A30", "#534AB7", "#BA7517", "#993556"]
 GRID_COLOR = "#D3D1C7"
 AXIS_TEXT = "#5F5E5A"
 EMPTY_TEXT = "#888780"
+RIGHT_AXIS_TEXT = "#534AB7"
 BACKGROUND = "#FFFFFF"
 BORDER = "#B4B2A9"
 
@@ -47,9 +48,14 @@ class Series:
 
 
 class TrendChart(QWidget):
-    """多条信号共用一个时间轴。
+    """多条信号共用一个时间轴，最多两根纵轴。
 
     window_s 是窗口长度：只显示最近这么多秒，更早的点在 feed 时被裁掉。
+
+    纵轴默认一根。量纲差得远的信号放在同一根轴上，小的那条会被压成贴底的
+    直线 —— 不是没数据，是被大的那条压平了。右轴交给它们，两条曲线都能看清；
+    代价是两根轴的刻度不能直接比较大小。所以「分轴」由调用方显式选择，
+    不做自动判断：自动分轴看着聪明，读数时却没人知道某条线读的是哪根轴。
     """
 
     def __init__(self, parent=None, window_s=10.0, max_points=1200, refresh_ms=50):
@@ -60,6 +66,7 @@ class TrendChart(QWidget):
 
         self._series = {}       # key -> Series
         self._order = []        # 保持加入顺序，图例与配色稳定
+        self._axis = {}         # key -> 0 左轴 / 1 右轴
         self._started = None    # 第一个点的时间，用于窗口裁切
 
         self._timer = QTimer(self)
@@ -68,14 +75,18 @@ class TrendChart(QWidget):
 
     # ---------------- 数据 ----------------
 
-    def add_series(self, key, label=None):
-        """加入一条序列。已存在返回 False，避免重复图例。"""
+    def add_series(self, key, label=None, axis=0):
+        """加入一条序列。已存在返回 False，避免重复图例。
+
+        axis=0 走左轴，axis=1 走右轴。同一根轴上所有序列共用一个量程。
+        """
         if key in self._series:
             return False
 
         color = PALETTE[len(self._order) % len(PALETTE)]
         self._series[key] = Series(key, label or key, color, self.max_points)
         self._order.append(key)
+        self._axis[key] = 1 if axis else 0
 
         if not self._timer.isActive():
             self._timer.start()
@@ -85,6 +96,7 @@ class TrendChart(QWidget):
         if key in self._series:
             del self._series[key]
             self._order.remove(key)
+            self._axis.pop(key, None)
             self.update()
             return True
         return False
@@ -139,9 +151,16 @@ class TrendChart(QWidget):
             while series.points and series.points[0][0] < cutoff:
                 series.points.popleft()
 
-    def range(self):
-        """所有序列在窗口内的 (最小, 最大)。没有数据返回 None。"""
-        ranges = [s.value_range() for s in self._series.values() if s.points]
+    def axis_of(self, key):
+        return self._axis.get(key, 0)
+
+    def has_right_axis(self):
+        return any(axis == 1 for axis in self._axis.values())
+
+    def range(self, axis=None):
+        """指定轴的 (最小, 最大)。axis=None 表示所有序列合并计算。"""
+        ranges = [s.value_range() for key, s in self._series.items()
+                  if s.points and (axis is None or self._axis.get(key, 0) == axis)]
         ranges = [r for r in ranges if r is not None]
         if not ranges:
             return None
@@ -160,7 +179,9 @@ class TrendChart(QWidget):
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.fillRect(self.rect(), QColor(BACKGROUND))
 
-        plot = self.rect().adjusted(52, 26, -10, -22)
+        # 有右轴时段右侧要留刻度位，否则数字压到曲线
+        right = -46 if self.has_right_axis() else -10
+        plot = self.rect().adjusted(52, 26, right, -22)
         painter.setPen(QPen(QColor(BORDER), 0.5))
         painter.drawRect(plot)
 
@@ -175,8 +196,8 @@ class TrendChart(QWidget):
         self._draw_legend(painter, plot)
         painter.end()
 
-    def _scale(self):
-        value_range = self.range()
+    def _scale(self, axis=0):
+        value_range = self.range(axis)
         low, high = value_range if value_range else (0.0, 1.0)
         if high - low < 1e-9:
             # 一条直线时上下各留 1，否则线会贴在边上
@@ -186,7 +207,8 @@ class TrendChart(QWidget):
         return low - pad, high + pad
 
     def _draw_grid(self, painter, plot):
-        low, high = self._scale()
+        low, high = self._scale(0)
+        right_low, right_high = self._scale(1)
         font = QFont()
         font.setPointSize(8)
         painter.setFont(font)
@@ -201,6 +223,14 @@ class TrendChart(QWidget):
             painter.setPen(QPen(QColor(AXIS_TEXT)))
             painter.drawText(QRectF(0, y - 8, plot.left() - 6, 16),
                              Qt.AlignRight | Qt.AlignVCenter, _fmt(value))
+
+            if self.has_right_axis():
+                # 右轴刻度单独一组：两根轴的数值不能直接比大小
+                value = right_high - (right_high - right_low) * i / rows
+                painter.setPen(QPen(QColor(RIGHT_AXIS_TEXT)))
+                painter.drawText(QRectF(plot.right() + 6, y - 8,
+                                        self.width() - plot.right() - 8, 16),
+                                 Qt.AlignLeft | Qt.AlignVCenter, _fmt(value))
 
         span = self.time_span()
         if span:
@@ -218,14 +248,15 @@ class TrendChart(QWidget):
 
         latest = span[1]
         x0 = latest - self.window_s
-        low, high = self._scale()
         kx = plot.width() / self.window_s
-        ky = plot.height() / (high - low)
 
         for key in self._order:
             series = self._series.get(key)
             if series is None or not series.points:
                 continue
+
+            low, high = self._scale(self._axis.get(key, 0))
+            ky = plot.height() / (high - low)
 
             # 整条线一次画完，不逐点调用 lineTo。
             # 逐点调用在采集线程同时运行时会让 shiboken 走到
@@ -252,7 +283,9 @@ class TrendChart(QWidget):
             if series is None:
                 continue
             latest = series.latest()
-            text = f"{series.label}" + ("" if latest is None else f" {_fmt(latest)}")
+            text = series.label + ("" if latest is None else f" {_fmt(latest)}")
+            if self._axis.get(key, 0) == 1:
+                text += "（右）"
             width = painter.fontMetrics().horizontalAdvance(text) + 22
 
             painter.setPen(Qt.NoPen)

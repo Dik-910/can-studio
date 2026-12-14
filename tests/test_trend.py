@@ -195,3 +195,74 @@ class TrendPaint(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+@unittest.skipUnless(HAVE_QT, "PySide6 not installed")
+class TrendTwoAxes(unittest.TestCase):
+    """双纵轴：量纲差得远的信号各有自己的量程。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def make(self):
+        from gui.trend import TrendChart
+
+        chart = TrendChart(window_s=10.0)
+        chart._timer.stop()
+        return chart
+
+    def test_series_remember_their_axis(self):
+        chart = self.make()
+        chart.add_series("left")
+        chart.add_series("right", axis=1)
+
+        self.assertEqual(chart.axis_of("left"), 0)
+        self.assertEqual(chart.axis_of("right"), 1)
+        self.assertTrue(chart.has_right_axis())
+
+    def test_axes_scale_independently(self):
+        chart = self.make()
+        chart.add_series("left")
+        chart.add_series("right", axis=1)
+
+        for i in range(10):
+            chart.feed("left", 100.0 + i * 0.1, 50.0 + i)       # 50 上下
+            chart.feed("right", 100.0 + i * 0.1, 0.001 * i)     # 千分之一量级
+
+        left_low, left_high = chart._scale(0)
+        right_low, right_high = chart._scale(1)
+
+        self.assertGreater(left_high, 10.0)
+        self.assertLess(right_high, 0.05, "右轴应当按自己的量纲缩放")
+
+    def test_merged_range_still_covers_both(self):
+        chart = self.make()
+        chart.add_series("left")
+        chart.add_series("right", axis=1)
+        chart.feed("left", 1.0, 50.0)
+        chart.feed("right", 1.0, 0.001)
+
+        low, high = chart.range()
+        self.assertLessEqual(low, 0.001)
+        self.assertGreaterEqual(high, 50.0)
+
+    def test_paint_with_both_axes(self):
+        chart = self.make()
+        chart.add_series("left")
+        chart.add_series("right", axis=1)
+        for i in range(30):
+            chart.feed("left", 100.0 + i * 0.1, 50.0 + (i % 5))
+            chart.feed("right", 100.0 + i * 0.1, 0.001 * (i % 3))
+
+        chart.resize(600, 200)
+        chart.grab()
+        self.assertEqual(len(chart.series_keys()), 2)
+
+    def test_remove_drops_axis_entry(self):
+        chart = self.make()
+        chart.add_series("right", axis=1)
+        chart.remove_series("right")
+
+        self.assertFalse(chart.has_right_axis())
+        self.assertEqual(chart.axis_of("right"), 0)

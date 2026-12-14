@@ -55,6 +55,11 @@ def ecu_handler(request):
         # 少一个字节服务器会回 0x13。假 ECU 不校验长度就测不出这类错。
         if request[1] in (0x04, 0x06) and len(request) != 6:
             return negative(request, 0x13)
+        if request[1] == 0x01:
+            # 59 01 <可用掩码> <DTC 格式> <条数>
+            return bytes([0x59, 0x01, 0xFF, 0x01, 0x00, 0x01])
+        if request[1] == 0x0A:
+            return bytes([0x59, 0x0A, 0xFF, 0xC1, 0x00, 0x87, 0x00])
         if request[1] == 0x02:
             return bytes([0x59, 0x02, 0xFF, 0xC1, 0x00, 0x87, 0x26])
         if request[1] == 0x03:
@@ -80,6 +85,8 @@ def ecu_handler(request):
     if sid == 0x3E:
         # 抑制正响应时服务器不回
         return None
+    if sid == 0x11:
+        return bytes([0x51, request[1] if len(request) > 1 else 0x01])
     if sid == 0x10:
         return b"\x50" + request[1:2] + b"\x00\x32\x13\x88"
     if sid == 0x14:
@@ -179,6 +186,18 @@ class MainWindowTest(unittest.TestCase):
         log = self.window.log_view.toPlainText()
         self.assertIn("0x0001", log, "快照里的 DID 应当被解码后打印")
 
+    def test_supported_list_reports_mask_and_codes(self):
+        """0x19 0A 列「支持哪些」，与 0x19 02「当前置位哪些」是两件事。"""
+        page = self.pages["故障码"]
+        page.support_button.click()
+
+        self.assertTrue(wait_for(self.app, lambda: page.table.rowCount() > 0))
+        self.assertIn("0xFF", page.avail_label.text())
+        self.assertIn("支持 1 条", page.avail_label.text())
+        self.assertEqual(page.table.item(0, 0).text(), "U010087")
+        self.assertEqual(page.table.item(0, 1).text(), "0x00",
+                         "支持列表里的状态是 0：支持但不一定置位")
+
     def test_dtc_clear_needs_confirmation(self):
         page = self.pages["故障码"]
         asked = []
@@ -200,6 +219,21 @@ class MainWindowTest(unittest.TestCase):
 
         self.assertIn("读取固件失败", self.window.log_view.toPlainText())
         self.assertTrue(page.start.isEnabled(), "start button must stay usable")
+
+    def test_flash_failure_resets_ecu(self):
+        """失败后复位：把 ECU 从编程会话里拉回默认会话，才谈得上重来。"""
+        page = self.pages["刷写"]
+        page.on_failed("transfer aborted")
+
+        self.assertTrue(wait_for(
+            self.app, lambda: "已发送复位" in self.window.log_view.toPlainText()))
+
+    def test_flash_failure_reset_can_be_disabled(self):
+        page = self.pages["刷写"]
+        page.reset_on_fail.setChecked(False)
+        page.on_failed("transfer aborted")
+
+        self.assertNotIn("已发送复位", self.window.log_view.toPlainText())
 
     def test_flash_digest_compares_both_fields(self):
         """摘要比对要同时看 CRC32 与长度，只比 CRC 会漏掉截断。"""

@@ -669,6 +669,10 @@ class DtcPage(Page):
         self.detail_button.clicked.connect(self.detail)
         self.clear_button = QPushButton("清除")
         self.clear_button.clicked.connect(self.clear)
+        self.support_button = QPushButton("支持列表")
+        self.support_button.setToolTip("0x19 01 读可用掩码与条数，0x19 0A 列出全部支持的码")
+        self.support_button.clicked.connect(self.supported)
+        self.avail_label = QLabel("可用掩码 —")
 
         # 清码不可逆，默认弹确认框；用例把它替换成直接返回 True 的函数
         self.confirm = self._ask_confirm
@@ -677,8 +681,10 @@ class DtcPage(Page):
         buttons.addWidget(QLabel("状态掩码"))
         buttons.addWidget(self.mask)
         buttons.addWidget(self.read_button)
+        buttons.addWidget(self.support_button)
         buttons.addWidget(self.detail_button)
         buttons.addWidget(self.clear_button)
+        buttons.addWidget(self.avail_label)
         buttons.addStretch(1)
 
         layout = QVBoxLayout(self)
@@ -718,6 +724,32 @@ class DtcPage(Page):
             self.table.setItem(row, 4, QTableWidgetItem("—"))
 
         self.app.log(f"读到 {len(entries)} 条故障")
+
+    def supported(self):
+        """列 ECU 支持的全部故障码，并取出可用掩码。
+
+        与「读取」的区别：0x19 02 只回当前置位的，0x19 0A 回「支持哪些」。
+        一台健康的 ECU 前者为空、后者非空 —— 分不清这两件事，就会把
+        「没有故障」误读成「不支持故障码」。
+        """
+        client = self.app.require_client()
+        if client is None:
+            return
+
+        def work():
+            info = dtc_mod.parse_report_number(client.read_dtc(0x01))
+            entries = dtc_mod.parse_report_by_mask(client.read_dtc(0x0A))
+            return info, entries
+
+        self.app.run(work, self.on_supported, self.on_error)
+
+    def on_supported(self, payload):
+        info, entries = payload
+        self.avail_label.setText(
+            f"可用掩码 0x{info['availability']:02X} · 格式 0x{info['format']:02X}"
+            f" · 支持 {len(entries)} 条")
+        self.on_entries(entries)
+        self.app.log(f"支持 {len(entries)} 条故障码，可用掩码 0x{info['availability']:02X}")
 
     def clear(self):
         client = self.app.require_client()
@@ -828,6 +860,11 @@ class FlashPage(Page):
 
         # 摘要 DID 是第二道独立确认：不依赖 0x31 例程，直接从 ECU 读回
         # (CRC32, 长度) 与本地固件比对。ECU 不回这个 DID 时只记一条日志。
+        self.reset_on_fail = QCheckBox("失败后复位 ECU（11 01）")
+        self.reset_on_fail.setChecked(True)
+        self.reset_on_fail.setToolTip("刷写中途失败时 ECU 可能停在编程会话，"
+                                      "复位一次才能回到默认会话重新开始")
+
         self.digest_check = QCheckBox("刷后比对摘要")
         self.digest_check.setChecked(True)
         self.digest_did = QLineEdit("0x0301")
@@ -853,6 +890,7 @@ class FlashPage(Page):
         buttons = QHBoxLayout()
         buttons.addWidget(self.verify)
         buttons.addWidget(self.digest_check)
+        buttons.addWidget(self.reset_on_fail)
         buttons.addWidget(self.digest_did)
         buttons.addStretch(1)
         buttons.addWidget(self.start)
@@ -961,6 +999,24 @@ class FlashPage(Page):
         self.cancel.setEnabled(False)
         self.progress.setValue(0)
         self.app.log(f"刷写失败：{message}")
+
+        if self.reset_on_fail.isChecked():
+            self.reset_ecu()
+
+    def reset_ecu(self):
+        """失败后复位一次。
+
+        刷写中途失败时 ECU 常常停在编程会话或半擦除状态，留在那里连
+        「重新开始」都发不出去。复位不修复任何东西，它只是把状态清干净。
+        """
+        client = self.app.client
+        if client is None:
+            self.app.log("无连接，跳过复位")
+            return
+
+        self.app.run(lambda: client.ecu_reset(0x01),
+                     lambda _r: self.app.log("已发送复位（11 01）"),
+                     lambda m: self.app.log(f"复位失败：{m}"))
 
     def cancel_flash(self):
         self._cancel_flag = True
@@ -1097,6 +1153,11 @@ class MonitorPage(Page):
         self.signal_combo = QComboBox()
         self.signal_combo.setMinimumWidth(220)
         self.signal_combo.setToolTip("从 DBC 里选一个信号加进曲线")
+        # 右轴给量纲差得远的信号。不做自动判断：读数时必须知道某条线看哪根轴
+        self.axis_box = QComboBox()
+        self.axis_box.addItem("左轴", 0)
+        self.axis_box.addItem("右轴", 1)
+        self.axis_box.setToolTip("加入时决定这条曲线读哪根纵轴；已在图中的信号先移除再加入")
         self.chart_button = QPushButton("加入/移除曲线")
         self.chart_button.clicked.connect(self.toggle_chart_series)
         clear_chart = QPushButton("清空曲线")
@@ -1105,6 +1166,7 @@ class MonitorPage(Page):
         chart_row = QHBoxLayout()
         chart_row.addWidget(QLabel("曲线"))
         chart_row.addWidget(self.signal_combo)
+        chart_row.addWidget(self.axis_box)
         chart_row.addWidget(self.chart_button)
         chart_row.addWidget(clear_chart)
         chart_row.addStretch(1)
@@ -1170,11 +1232,11 @@ class MonitorPage(Page):
     def series_key(frame_id, signal_name):
         return f"{frame_id:03X}.{signal_name}"
 
-    def add_series_for(self, frame_id, signal_name):
+    def add_series_for(self, frame_id, signal_name, axis=0):
         """直接按 ID 与信号名加曲线，测试与脚本用。"""
         key = self.series_key(frame_id, signal_name)
         if self.chart.series(key) is None:
-            self.chart.add_series(key, f"0x{frame_id:03X}.{signal_name}")
+            self.chart.add_series(key, f"0x{frame_id:03X}.{signal_name}", axis=axis)
         return key
 
     def toggle_chart_series(self):
@@ -1190,8 +1252,9 @@ class MonitorPage(Page):
             self.chart.remove_series(key)
             self.app.log(f"曲线移除 {label}")
         else:
-            self.chart.add_series(key, label)
-            self.app.log(f"曲线加入 {label}")
+            axis = self.axis_box.currentData()
+            self.chart.add_series(key, label, axis=axis)
+            self.app.log(f"曲线加入 {label}（{'右轴' if axis else '左轴'}）")
 
     # ---------------- 采集 ----------------
 
